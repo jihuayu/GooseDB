@@ -268,6 +268,12 @@ impl Rewrite {
                     // across all functions in this stage, including scalar subqueries.
                     let mut keys = HashMap::<Expr, Expr>::new();
                     for window in window_exprs.iter_mut() {
+                        self.guard_filtered_arguments(
+                            &mut window.args,
+                            &mut [],
+                            &mut window.filter,
+                            &mut base,
+                        )?;
                         for expr in window.expressions_mut() {
                             if expr.any_expr(&mut is_subquery) {
                                 if let Some(rewritten) = keys.get(expr) {
@@ -315,13 +321,14 @@ impl Rewrite {
                     .any(|e| e.any_expr(&mut is_subquery)) =>
                 {
                     let mut base = input.take();
-                    let mut rewrite = |xs: Vec<Expr>| {
-                        xs.into_iter()
-                            .map(|e| self.expr(e, &mut base))
-                            .collect::<Result<Vec<_>, _>>()
-                    };
-                    let group_exprs = rewrite(std::mem::take(group_exprs))?;
-                    let aggr_exprs = rewrite(std::mem::take(aggr_exprs))?;
+                    let group_exprs = std::mem::take(group_exprs)
+                        .into_iter()
+                        .map(|e| self.expr(e, &mut base))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let aggr_exprs = std::mem::take(aggr_exprs)
+                        .into_iter()
+                        .map(|e| self.aggregate_expr(e, &mut base))
+                        .collect::<Result<Vec<_>, _>>()?;
                     LogicalPlan::Aggregate {
                         default_groups: std::mem::take(default_groups),
                         input: Box::new(base),
@@ -340,6 +347,59 @@ impl Rewrite {
 
     pub(super) fn expr(&mut self, e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
         self.guarded_expr(e, input, None)
+    }
+
+    /// An aggregate reads its arguments only for rows its FILTER keeps, so a
+    /// subquery in an argument is evaluated under that condition.
+    fn aggregate_expr(&mut self, mut e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
+        let mut target = &mut e;
+        while let Expr::Alias { expr, .. } = target {
+            target = expr.as_mut();
+        }
+        if let Expr::Aggregate {
+            args,
+            filter,
+            order_by,
+            ..
+        } = target
+        {
+            if self.guard_filtered_arguments(args, order_by, filter, input)? {
+                return Ok(e);
+            }
+        }
+        self.expr(e, input)
+    }
+
+    /// Lifts subqueries in the arguments of an aggregate or window function with a
+    /// FILTER clause so they run only for rows the FILTER keeps. Returns whether
+    /// the expression was rewritten.
+    fn guard_filtered_arguments(
+        &mut self,
+        args: &mut [Expr],
+        order_by: &mut [goose_ir::SortExpr],
+        filter: &mut Option<Box<Expr>>,
+        input: &mut LogicalPlan,
+    ) -> Result<bool, IrError> {
+        let Some(filter) = filter else {
+            return Ok(false);
+        };
+        if !args
+            .iter()
+            .chain(order_by.iter().map(|key| &key.expr))
+            .any(|arg| arg.any_expr(&mut is_subquery))
+        {
+            return Ok(false);
+        }
+        let condition = self.expr(filter.take(), input)?;
+        let selected = self.guard_slot(input, conditional(condition, lit(true), lit(false)))?;
+        for arg in args.iter_mut() {
+            *arg = self.guarded_expr(arg.take(), input, Some(&selected))?;
+        }
+        for key in order_by.iter_mut() {
+            key.expr = self.guarded_expr(key.expr.take(), input, Some(&selected))?;
+        }
+        **filter = selected;
+        Ok(true)
     }
 
     pub(super) fn guard_slot(
@@ -422,6 +482,32 @@ impl Rewrite {
                 else_expr: fallback,
                 data_type: data_type.clone(),
             });
+        }
+        if let Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::Coalesce,
+            args,
+            ..
+        } = &mut node
+        {
+            if args.iter().skip(1).any(|a| a.any_expr(&mut is_subquery)) {
+                // COALESCE reads an argument only where every earlier one is NULL.
+                let mut remaining = guard.cloned().unwrap_or_else(|| lit(true));
+                let last = args.len() - 1;
+                for (i, arg) in args.iter_mut().enumerate() {
+                    let scope = if i == 0 { guard } else { Some(&remaining) };
+                    let value = self.guarded_expr(arg.take(), input, scope)?;
+                    if i == last {
+                        *arg = value;
+                        break;
+                    }
+                    let null = lit(ScalarValue::Null(value.get_type()));
+                    let slot =
+                        self.guard_slot(input, conditional(remaining.clone(), value, null))?;
+                    remaining = self.guard_slot(input, remaining.and(is_null(slot.clone())))?;
+                    *arg = slot;
+                }
+                return Ok(node);
+            }
         }
         let mut node = map_expr_children(node, |e| {
             self.guarded_expr(e, input, guard).map(Transformed::yes)
