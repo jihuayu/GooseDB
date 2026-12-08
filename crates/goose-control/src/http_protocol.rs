@@ -18,7 +18,9 @@ use std::fmt;
 
 use serde::Serialize;
 use serde_json::json;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -160,8 +162,8 @@ pub(super) struct ParsedHttpRequest {
 /// Reads one request. `refuses_credential(path, authorization)` reports whether the route
 /// rejects the presented credential without further I/O; such requests are refused before a
 /// large body is read.
-pub(super) async fn read_http_request(
-    stream: &mut TcpStream,
+pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     buf: &mut Vec<u8>,
     refuses_credential: impl FnOnce(&str, Option<&str>) -> bool,
 ) -> Result<Option<ParsedHttpRequest>, HttpFrameError> {

@@ -1098,15 +1098,27 @@ impl fmt::Display for ScalarValue {
     }
 }
 
-pub fn int_cast_error(error: &std::num::ParseIntError, message: String) -> IrError {
-    use std::num::IntErrorKind;
-    if matches!(
-        error.kind(),
-        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow
-    ) {
-        IrError::overflow(message)
-    } else {
-        IrError::type_mismatch(message)
+/// Parses SQL integer text: surrounding whitespace, an optional sign and ASCII digits.
+///
+/// Text of any other form is a type mismatch, even when its leading digits already exceed
+/// `T`, and so is a minus sign for an unsigned `T`, including on zero. A well-formed number
+/// outside `T` is an overflow.
+pub fn parse_int_text<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+    text: &str,
+    message: impl FnOnce() -> String,
+) -> Result<T, IrError> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(IrError::type_mismatch(message()));
+    }
+    match trimmed.parse() {
+        Ok(value) => Ok(value),
+        // Only an unsigned type rejects `-1`; its text has no minus sign at all.
+        Err(_) if trimmed.starts_with('-') && "-1".parse::<T>().is_err() => {
+            Err(IrError::type_mismatch(message()))
+        }
+        Err(_) => Err(IrError::overflow(message())),
     }
 }
 
@@ -1139,12 +1151,10 @@ fn parse_int_str<T: std::str::FromStr<Err = std::num::ParseIntError>>(
     dst_label: &str,
     wrap: fn(T) -> ScalarValue,
 ) -> Result<ScalarValue, IrError> {
-    s.trim().parse::<T>().map(wrap).map_err(|e| {
-        int_cast_error(
-            &e,
-            format!("Cannot cast {src_label} '{s}' to {dst_label}: {e}"),
-        )
+    parse_int_text(s, || {
+        format!("Cannot cast {src_label} '{s}' to {dst_label}")
     })
+    .map(wrap)
 }
 
 pub fn float_to_bool(value: f64) -> Result<bool, IrError> {
@@ -1635,6 +1645,36 @@ pub fn parse_iso_timestamp_micros(raw: &str) -> Result<i64, IrError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_text_casts_separate_malformed_input_from_out_of_range_numbers() {
+        use crate::ErrorCode;
+        let cast = |text: &str, target: DataType| {
+            ScalarValue::Utf8(text.to_owned())
+                .cast_to(&target)
+                .map_err(|error| error.code())
+        };
+        for (text, target, expected) in [
+            (" -0 ", DataType::UInt8, Err(ErrorCode::TypeMismatch)),
+            ("-000", DataType::UInt64, Err(ErrorCode::TypeMismatch)),
+            ("+7", DataType::UInt16, Ok(ScalarValue::UInt16(7))),
+            ("-128", DataType::Int8, Ok(ScalarValue::Int8(-128))),
+            ("-1", DataType::UInt32, Err(ErrorCode::TypeMismatch)),
+            ("128", DataType::Int8, Err(ErrorCode::Overflow)),
+            ("300x", DataType::Int8, Err(ErrorCode::TypeMismatch)),
+            (
+                "99999999999999999999z",
+                DataType::Int64,
+                Err(ErrorCode::TypeMismatch),
+            ),
+            ("1_000", DataType::Int32, Err(ErrorCode::TypeMismatch)),
+            ("-", DataType::Int32, Err(ErrorCode::TypeMismatch)),
+            ("+-1", DataType::Int32, Err(ErrorCode::TypeMismatch)),
+            ("", DataType::UInt8, Err(ErrorCode::TypeMismatch)),
+        ] {
+            assert_eq!(cast(text, target.clone()), expected, "{text:?} AS {target}");
+        }
+    }
 
     #[test]
     fn timestamp_text_keeps_negative_and_fractional_microseconds_exact() {
