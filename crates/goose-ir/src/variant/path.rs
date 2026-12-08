@@ -98,9 +98,13 @@ impl VariantPath {
                         while i < bytes.len() {
                             let b = bytes[i];
                             if b == b'\\' && i + 1 < bytes.len() {
-                                let escaped = trimmed[i + 1..].chars().next().unwrap();
-                                field.push(escaped);
-                                i += 1 + escaped.len_utf8();
+                                let mut rest = &trimmed[i + 1..];
+                                field.push(lenient_escape(&mut rest).ok_or_else(|| {
+                                    IrError::invalid_sql(format!(
+                                        "Invalid escape in variant path '{input}'"
+                                    ))
+                                })?);
+                                i = trimmed.len() - rest.len();
                                 continue;
                             }
                             if b == quote {
@@ -138,6 +142,12 @@ impl VariantPath {
                         i += 1;
                         segments.push(PathSegment::Index(idx));
                     }
+                }
+                // A bare key may begin the path. After `]` a segment must start with `.` or `[`.
+                _ if i > 0 && bytes[i - 1] == b']' => {
+                    return Err(IrError::invalid_sql(format!(
+                        "Expected '.' or '[' after ']' in variant path '{input}'"
+                    )));
                 }
                 _ => {
                     let start = i;
@@ -219,6 +229,23 @@ fn strict_quoted_field(mut remaining: &str, quote: char) -> Option<(String, &str
         }
     }
     None
+}
+
+/// Decodes one escape after `\` in a quoted key of [`VariantPath::parse`]. JSON escapes
+/// decode as in object keys, so `$["a\nb"]` and `$["\u00e9"]` name the keys a parsed
+/// document stores. Any other character stands for itself, as in `\'` and `\.`.
+fn lenient_escape(remaining: &mut &str) -> Option<char> {
+    let escaped = remaining.chars().next()?;
+    *remaining = &remaining[escaped.len_utf8()..];
+    Some(match escaped {
+        'b' => '\x08',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'u' => strict_unicode(remaining)?,
+        other => other,
+    })
 }
 
 fn strict_unicode(remaining: &mut &str) -> Option<char> {
@@ -314,5 +341,50 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn lenient_quoted_keys_decode_json_escapes() {
+        let field = |text: &str| PathSegment::Field(text.into());
+        for (input, key) in [
+            (r#"$["\u00e9"]"#, "\u{e9}"),
+            (r#"$['a\nb']"#, "a\nb"),
+            (r#"$["\b\f\r\t"]"#, "\x08\x0c\r\t"),
+            (r#"$["\uD83E\uDD80"]"#, "\u{1f980}"),
+            (r#"$["a\"b"]"#, "a\"b"),
+            (r#"$['it\'s']"#, "it's"),
+            (r#"$["\\\/"]"#, "\\/"),
+            (r#"$['a\.b']"#, "a.b"),
+        ] {
+            assert_eq!(
+                VariantPath::parse(input).unwrap().segments(),
+                &[field(key)],
+                "{input}"
+            );
+        }
+        for invalid in [
+            r#"$["\uD800"]"#,
+            r#"$["\uDC00"]"#,
+            r#"$["\u12"]"#,
+            r#"$["\uZZZZ"]"#,
+        ] {
+            assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn lenient_paths_require_a_separator_after_a_bracket() {
+        for invalid in ["$['a']b", "$[0]a", "a[0]b", r#"$["a"]x.y"#] {
+            assert!(VariantPath::parse(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            VariantPath::parse("a[0]['b'].c").unwrap().segments(),
+            &[
+                PathSegment::Field("a".into()),
+                PathSegment::Index(0),
+                PathSegment::Field("b".into()),
+                PathSegment::Field("c".into()),
+            ]
+        );
     }
 }
