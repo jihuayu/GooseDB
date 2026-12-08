@@ -123,7 +123,7 @@ impl PullSlotPermit<'_> {
         if self.sink.cancelled.load(Ordering::Acquire) {
             return Err(ExecError::cancelled("Result stream was cancelled").into());
         }
-        if let PullTarget::Output { sink, .. } = &self.sink.target {
+        if let PullTarget::Output(sink) = &self.sink.target {
             return deliver_root_chunks(batch.0, sink)
                 .inspect_err(|e| self.sink.slot.fail((**e).clone()));
         }
@@ -153,6 +153,28 @@ enum PullSource {
     Inline(Box<dyn FnMut() -> exn::Result<PullStep, ExecError> + Send>),
 }
 
+/// Cancels a local result stream from any thread.
+#[derive(Clone)]
+pub struct StreamCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    slot: Option<Arc<PullSlot>>,
+}
+
+impl StreamCancelHandle {
+    /// Stops the stream's producer. A producer waiting for the consumer to take its
+    /// previous batch wakes immediately, and the next pull reports cancellation.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(slot) = &self.slot {
+            slot.fail(ExecError::cancelled("Result stream was cancelled"));
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
 /// Bounded local result stream. Streaming pipelines use a producer and one
 /// charged output slot. Blocking roots run on first pull and retain their own
 /// charged result cursor until consumed or dropped.
@@ -168,8 +190,16 @@ impl PhysicalPlanStream {
         self.profile.as_deref()
     }
 
-    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancelled)
+    /// Returns a handle that cancels this stream from any thread.
+    pub fn cancel_handle(&self) -> StreamCancelHandle {
+        let slot = match &self.source {
+            Some(PullSource::Buffered { slot, .. }) => Some(Arc::clone(slot)),
+            _ => None,
+        };
+        StreamCancelHandle {
+            cancelled: Arc::clone(&self.cancelled),
+            slot,
+        }
     }
 
     fn close(&mut self) {
@@ -197,6 +227,14 @@ impl Iterator for PhysicalPlanStream {
     type Item = exn::Result<RowVector, ExecError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.source.as_ref()?;
+        if self.cancelled.load(Ordering::Acquire) {
+            // A batch buffered before the cancel must not reach the caller.
+            self.close();
+            return Some(Err(
+                ExecError::cancelled("Result stream was cancelled").into()
+            ));
+        }
         let result = match self.source.as_mut()? {
             PullSource::Inline(pull) => pull(),
             PullSource::Buffered { receiver, slot, .. } => match receiver.recv() {
@@ -254,10 +292,7 @@ fn deliver_root_chunks(batch: RowVector, output: &RootOutput) -> exn::Result<(),
 #[derive(Clone)]
 enum PullTarget {
     Channel(mpsc::SyncSender<PullItem>),
-    Output {
-        sink: RootOutput,
-        abort: Arc<AtomicBool>,
-    },
+    Output(RootOutput),
 }
 
 #[derive(Clone)]
@@ -265,6 +300,10 @@ pub(super) struct PhysicalPullSink {
     target: PullTarget,
     pool: Arc<MemoryPool>,
     cancelled: Arc<AtomicBool>,
+    /// Set by `cancel_producer` on a driver error to retire sibling drivers without
+    /// marking the caller's stream/job cancelled (so `PhysicalPlanStream::next`
+    /// surfaces the real producer error rather than `Cancelled`).
+    abort: Arc<AtomicBool>,
     schema_override: Option<Arc<Schema>>,
     send_gate: Arc<Mutex<()>>,
     slot: Arc<PullSlot>,
@@ -277,13 +316,10 @@ impl PhysicalPullSink {
         cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            // A driver error aborts sibling pulls without marking the caller's job cancelled.
-            target: PullTarget::Output {
-                sink: output,
-                abort: Arc::default(),
-            },
+            target: PullTarget::Output(output),
             pool,
             cancelled,
+            abort: Arc::default(),
             schema_override: None,
             send_gate: Arc::default(),
             slot: Arc::new(PullSlot::new()),
@@ -359,19 +395,11 @@ impl PhysicalPullSink {
     }
 
     pub(super) fn producer_aborted(&self) -> bool {
-        match &self.target {
-            PullTarget::Channel(_) => &self.cancelled,
-            PullTarget::Output { abort, .. } => abort,
-        }
-        .load(Ordering::Acquire)
+        self.abort.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
 
     pub(super) fn cancel_producer(&self) {
-        match &self.target {
-            PullTarget::Channel(_) => &self.cancelled,
-            PullTarget::Output { abort, .. } => abort,
-        }
-        .store(true, Ordering::Release);
+        self.abort.store(true, Ordering::Release);
         self.slot.close();
     }
 
@@ -380,6 +408,7 @@ impl PhysicalPullSink {
             target: self.target.clone(),
             pool: Arc::clone(&self.pool),
             cancelled: Arc::clone(&self.cancelled),
+            abort: Arc::clone(&self.abort),
             schema_override: self.schema_override.clone().or(Some(schema)),
             send_gate: Arc::clone(&self.send_gate),
             slot: Arc::clone(&self.slot),
@@ -444,6 +473,7 @@ pub(crate) fn execute_to_output(
     ctx: &ExecutionContext<'_>,
     output: &RootOutput,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
+    ctx.check_cancelled()?;
     let started = Instant::now();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
@@ -456,17 +486,16 @@ pub(crate) fn execute_to_output(
             }
             None => (None, None, None, ctx.flow_registry.clone()),
         };
+    // The output sink and every check derived from this context share one flag.
+    let cancelled = ctx.shared_cancelled.clone().unwrap_or_default();
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
         flow_registry,
+        shared_cancelled: Some(Arc::clone(&cancelled)),
         ..ctx.clone()
     };
-    let sink = PhysicalPullSink::for_output(
-        output.clone(),
-        pool.clone(),
-        ctx.shared_cancelled.clone().unwrap_or_default(),
-    );
+    let sink = PhysicalPullSink::for_output(output.clone(), pool.clone(), cancelled);
     let mut summary = None;
     let body = cache.register_root_ctes(plan, ctx.flow_registry.as_deref());
     let node = stream_plan_into_sink(body, &sink, &ctx, &mut summary)
@@ -533,7 +562,7 @@ impl LocalStreamContext {
             cte_results: Some(&self.ctes),
             cancelled: Some(&self.cancelled),
             parent_cancelled: self.parent_cancelled.as_deref(),
-            shared_cancelled: self.parent_cancelled.clone(),
+            shared_cancelled: Some(Arc::clone(&self.cancelled)),
             sink_runtime: self.sink.clone(),
             spill_runtime: self.spill.clone(),
             memory_pool: Some(Arc::clone(&self.pool)),
@@ -666,6 +695,7 @@ impl LocalStreamContext {
                 target: PullTarget::Channel(sender.clone()),
                 pool,
                 cancelled: Arc::clone(&cancelled),
+                abort: Arc::default(),
                 schema_override: None,
                 send_gate: Arc::new(Mutex::new(())),
                 slot: Arc::clone(&slot),
@@ -712,7 +742,13 @@ impl LocalStreamContext {
                         Ok(profile) => Some(profile),
                         Err(error) => {
                             sink.slot.close();
-                            let _ = sender.send(Err(error));
+                            // A cancelled consumer reports the cancellation itself and
+                            // may never drain a full channel.
+                            if sink.cancelled.load(Ordering::Acquire) {
+                                let _ = sender.try_send(Err(error));
+                            } else {
+                                let _ = sender.send(Err(error));
+                            }
                             None
                         }
                     }
@@ -779,5 +815,47 @@ impl BoundedBatchCollector {
             collector.push_charged(batch);
         }
         Ok(collector.into_batches())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn cancel_handle_wakes_producer_waiting_for_the_consumer() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let slot = Arc::new(PullSlot::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sink = PhysicalPullSink {
+            target: PullTarget::Channel(sender),
+            pool: MemoryPool::new(1 << 20),
+            cancelled: Arc::clone(&cancelled),
+            abort: Arc::default(),
+            schema_override: None,
+            send_gate: Arc::default(),
+            slot: Arc::clone(&slot),
+        };
+        // The consumer has not taken the previous batch yet.
+        slot.state.lock().available = false;
+        let (done_tx, done_rx) = mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let outcome = sink.acquire_slot().map(drop);
+            done_tx.send(outcome.map_err(|e| e.code)).unwrap();
+        });
+        assert!(done_rx.recv_timeout(Duration::from_millis(20)).is_err());
+        let handle = StreamCancelHandle {
+            cancelled,
+            slot: Some(slot),
+        };
+        handle.cancel();
+        assert!(handle.is_cancelled());
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(goose_ir::ErrorCode::Cancelled)
+        );
+        producer.join().unwrap();
     }
 }
