@@ -568,7 +568,22 @@ body .VPLocalSearchBox .shell {
 .console-home .tab-btn:hover { color: var(--ink); }
 .console-home .tab-btn:focus-visible { outline-offset: -3px; }
 
-.example-panel { padding: 12px 14px 14px; }
+.example-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.example-panel {
+  grid-area: 1 / 1;
+  min-width: 0;
+  padding: 12px 14px 14px;
+}
+
+.example-panel.is-inactive {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
 
 .example-language {
   color: var(--ink-2);

@@ -280,18 +280,22 @@ async function copyRepro() {
             {{ example.label }}
           </button>
         </div>
-        <div
-          v-for="(example, index) in examples"
-          v-show="active === index"
-          :id="`docs-example-panel-${index}`"
-          :key="example.label"
-          class="example-panel"
-          role="tabpanel"
-          :aria-labelledby="`docs-example-tab-${index}`"
-          tabindex="0"
-        >
-          <span class="example-language">{{ example.language }}</span>
-          <pre><code>{{ example.code }}</code></pre>
+        <div class="example-panels">
+          <div
+            v-for="(example, index) in examples"
+            :id="`docs-example-panel-${index}`"
+            :key="example.label"
+            class="example-panel"
+            :class="{ 'is-inactive': active !== index }"
+            role="tabpanel"
+            :aria-labelledby="`docs-example-tab-${index}`"
+            :aria-hidden="active !== index"
+            :inert="active !== index"
+            :tabindex="active === index ? 0 : -1"
+          >
+            <span class="example-language">{{ example.language }}</span>
+            <pre><code>{{ example.code }}</code></pre>
+          </div>
         </div>
       </section>
     </div>
